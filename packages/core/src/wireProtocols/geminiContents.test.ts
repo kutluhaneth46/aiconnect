@@ -279,3 +279,27 @@ test('a calling mode Gemini does not know is refused with a 400 that names it, w
     assert.throws(() => read(mode), refusal, mode);
   }
 });
+
+test('many streamed model chunks merge in linear time, so a follow-up does not pay for each past piece again', () => {
+  const answer = 'Dune costs 120 SEK. '.repeat(1600);
+  const pieces = 8000;
+  const size = answer.length / pieces;
+  const contents = [
+    { role: 'user', parts: [{ text: 'Price?' }] },
+    ...Array.from({ length: pieces }, (_, i) => ({
+      role: 'model',
+      parts: [{ text: answer.slice(i * size, (i + 1) * size) }],
+    })),
+    { role: 'user', parts: [{ text: 'In stock?' }] },
+  ];
+  const started = performance.now();
+  const { request } = geminiContents.read({ contents }, URL_GENERATE);
+  const ms = performance.now() - started;
+  assert.deepEqual(request.messages, [
+    { role: 'user', content: 'Price?' },
+    { role: 'assistant', content: answer },
+    { role: 'user', content: 'In stock?' },
+  ]);
+  // On main, turns() revalidated every earlier part at each chunk (~190 ms here for 8000 pieces).
+  assert.ok(ms < 40, `expected a linear merge under 40 ms, took ${ms.toFixed(2)} ms`);
+});

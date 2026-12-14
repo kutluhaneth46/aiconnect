@@ -239,15 +239,18 @@ function readUser(reading: Reading, parts: WirePart[]): void {
 
 // Consecutive model contents are one answer: a chat of Google's Gen AI SDK keeps a streamed answer in its history as
 // one content per chunk, so their parts are read as one assistant message rather than one message per piece of text.
-// The contents are copied, so the app's body stays as it sent it.
+// Each content's parts are validated once and appended, so a long stream stays linear in the number of chunks. The
+// contents are copied, so the app's body stays as it sent it.
 function turns(contents: WireContent[]): WireContent[] {
   const merged: WireContent[] = [];
   for (const content of contents) {
+    const parts = objectList(content.parts, 'parts');
     const last = merged.at(-1);
     if (last?.role === 'model' && content.role === 'model') {
-      last.parts = [...objectList(last.parts, 'parts'), ...objectList(content.parts, 'parts')];
+      const lastParts = last.parts ?? (last.parts = []);
+      lastParts.push(...parts);
     } else {
-      merged.push({ ...content });
+      merged.push({ ...content, parts: [...parts] });
     }
   }
   return merged;
