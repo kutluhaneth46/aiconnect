@@ -210,6 +210,76 @@ test('a dropped subscription opens again and reads the task once more, so a stat
     assert.equal(server.gets(), 2);
   });
 
+// The failures of a request that never reached the server: a network that is down, and a gateway whose server is.
+const OUTAGES = [
+  ['the network is down', () => Promise.reject(new TypeError('fetch failed'))],
+  ['a gateway answers 503', () => Promise.resolve(new Response('Service Unavailable', { status: 503 }))],
+] as const;
+
+for (const [outage, fail] of OUTAGES) {
+  for (const method of ['subscriptions/listen', 'tasks/get']) {
+    test(`a task is followed to its result when ${outage} for ${method} as its dropped stream opens again`,
+      async (t) => {
+        openTab(t);
+        const server = modernTaskServer();
+        let failures = 0;
+        const source = new McpToolSource(await listening(server.http, t), 'reports', {
+          fetch: (url, init) => {
+            if (failures > 0 && String(init?.body).includes(`"${method}"`)) {
+              failures -= 1;
+              return fail();
+            }
+            return fetch(url, init);
+          },
+        });
+        const call = source.callTool('report', {});
+        await server.created;
+        await settle();
+        failures = 1;
+        server.dropStreams();
+        await settle();
+        server.finish('Done after the outage');
+        assert.equal(await call, 'Done after the outage');
+        assert.equal(failures, 0);
+        assert.equal(server.runs(), 1);
+      });
+  }
+}
+
+test('a server that stays out of reach is asked for the subscription six times more, then the outcome is unknown',
+  async (t) => {
+    openTab(t);
+    const server = modernTaskServer();
+    let listens = 0;
+    const source = new McpToolSource(await listening(server.http, t), 'reports', {
+      fetch: (url, init) => {
+        if (String(init?.body).includes('"subscriptions/listen"')) {
+          listens += 1;
+          // Each attempt fails 40 seconds later, as a connection that times out does: no stream stayed open, so the
+          // wait never starts the attempts again.
+          mock.timers.tick(40_000);
+          return Promise.reject(new TypeError('fetch failed'));
+        }
+        return fetch(url, init);
+      },
+    });
+    await source.listTools();
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    t.after(() => mock.timers.reset());
+    let outcome: unknown;
+    void source.callTool('report', {}).then((result) => {
+      outcome = result;
+    });
+    await server.created;
+    for (let turn = 0; turn < 20 && outcome === undefined; turn += 1) {
+      await arrived();
+      mock.timers.tick(8_000);
+    }
+    await arrived();
+    assert.equal(outcome, INTERRUPTED);
+    assert.equal(listens, 7);
+  });
+
 test('a server that refuses the subscription leaves the outcome unknown and is asked nothing in a loop', async (t) => {
   openTab(t);
   const server = modernTaskServer({ refusesListen: true });

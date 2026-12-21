@@ -18,7 +18,7 @@ import type { EventWriter } from './eventStream.ts';
 import type { WalletAnswer } from './walletAnswer.ts';
 import {
   EMPTY_PARAMETERS, LOGPROBS, allowedToolUse, declaredToolChoice, errorType, filePart, invalidField, objectList,
-  refuseUnlistedFields, requestToolArguments, toolMode, toolNameOf, unsupported, userContent,
+  optionalText, refuseUnlistedFields, requestToolArguments, toolMode, toolNameOf, unsupported, userContent,
 } from './wireProtocol.ts';
 import type { AnswerContext, RequestFields, ToolUse, WireProtocol, WireRequest } from './wireProtocol.ts';
 
@@ -211,18 +211,19 @@ function readToolChoice(choice: ChatBody['tool_choice']): ToolChoice | undefined
 
 // `allowed_tools` names the functions the model may call, in the mode `auto` or `required`.
 function readAllowedTools(allowed: AllowedTools | undefined, tools: ToolDefinition[] | undefined): ToolUse {
-  const mode = allowed?.mode;
+  const mode = optionalText(allowed?.mode, 'allowed_tools.mode');
   if (mode !== 'auto' && mode !== 'required') {
     throw unsupported(`the ${mode ?? 'missing'} mode of allowed_tools`);
   }
   const names = objectList(allowed?.tools, 'allowed_tools.tools').map((entry) => {
-    if (entry.type !== 'function') {
+    if (optionalText(entry.type, 'allowed_tools.tools.type') !== 'function') {
       throw unsupported(`${entry.type} tools in allowed_tools`);
     }
-    if (!entry.function?.name) {
+    const name = optionalText(entry.function?.name, 'allowed_tools.tools.function.name');
+    if (!name) {
       throw unsupported('a function without a name in allowed_tools');
     }
-    return entry.function.name;
+    return name;
   });
   if (!names.length) {
     throw unsupported('allowed_tools without a function');
@@ -233,7 +234,7 @@ function readAllowedTools(allowed: AllowedTools | undefined, tools: ToolDefiniti
 function readToolUse(chat: ChatBody): ToolUse {
   const tools = readTools(chat.tools);
   const choice = chat.tool_choice;
-  if (choice && typeof choice === 'object' && choice.type === 'allowed_tools') {
+  if (choice && typeof choice === 'object' && optionalText(choice.type, 'tool_choice.type') === 'allowed_tools') {
     return readAllowedTools(choice.allowed_tools, tools);
   }
   return { tools, toolChoice: declaredToolChoice(tools, readToolChoice(choice)) };
