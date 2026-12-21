@@ -280,26 +280,47 @@ test('a calling mode Gemini does not know is refused with a 400 that names it, w
   }
 });
 
+// The fastest of five reads of a body, so one pause of the garbage collector or of a loaded machine counts for nothing.
+function fastestRead(contents: unknown[]): number {
+  let fastest = Infinity;
+  for (let run = 0; run < 5; run += 1) {
+    const started = performance.now();
+    geminiContents.read({ contents }, URL_GENERATE);
+    fastest = Math.min(fastest, performance.now() - started);
+  }
+  return fastest;
+}
+
 test('many streamed model chunks merge in linear time, so a follow-up does not pay for each past piece again', () => {
   const answer = 'Dune costs 120 SEK. '.repeat(1600);
   const pieces = 8000;
   const size = answer.length / pieces;
-  const contents = [
-    { role: 'user', parts: [{ text: 'Price?' }] },
-    ...Array.from({ length: pieces }, (_, i) => ({
-      role: 'model',
-      parts: [{ text: answer.slice(i * size, (i + 1) * size) }],
-    })),
-    { role: 'user', parts: [{ text: 'In stock?' }] },
-  ];
-  const started = performance.now();
+  const texts = Array.from({ length: pieces }, (_, i) => ({ text: answer.slice(i * size, (i + 1) * size) }));
+  const question = { role: 'user', parts: [{ text: 'Price?' }] };
+  const followUp = { role: 'user', parts: [{ text: 'In stock?' }] };
+  const contents = [question, ...texts.map((part) => ({ role: 'model', parts: [part] })), followUp];
   const { request } = geminiContents.read({ contents }, URL_GENERATE);
-  const ms = performance.now() - started;
   assert.deepEqual(request.messages, [
     { role: 'user', content: 'Price?' },
     { role: 'assistant', content: answer },
     { role: 'user', content: 'In stock?' },
   ]);
-  // On main, turns() revalidated every earlier part at each chunk (~190 ms here for 8000 pieces).
-  assert.ok(ms < 40, `expected a linear merge under 40 ms, took ${ms.toFixed(2)} ms`);
+  assert.equal(contents[1].parts.length, 1);
+  // The same answer in one content of 8,000 parts reads in linear time on main too, and the machine's load slows
+  // both reads alike. On main, turns() copied every earlier part at each chunk: 8,000 chunks read in 190 to 260 ms
+  // on a quiet machine, over 100 times the one content.
+  const chunked = fastestRead(contents);
+  const whole = fastestRead([question, { role: 'model', parts: texts }, followUp]);
+  assert.ok(chunked < whole * 10 + 20, `8,000 chunks: ${chunked.toFixed(1)} ms, one content: ${whole.toFixed(1)} ms`);
+});
+
+test('a model content of 200,000 parts after another one is read, where spreading them overflowed the stack', () => {
+  const parts = Array.from({ length: 200_000 }, () => ({ text: 'a' }));
+  const { request } = geminiContents.read({ contents: [
+    { role: 'user', parts: [{ text: 'Price?' }] },
+    { role: 'model', parts: [{ text: 'Dune ' }] },
+    { role: 'model', parts },
+    { role: 'user', parts: [{ text: 'In stock?' }] },
+  ] }, URL_GENERATE);
+  assert.equal(request.messages[1].content, `Dune ${'a'.repeat(200_000)}`);
 });

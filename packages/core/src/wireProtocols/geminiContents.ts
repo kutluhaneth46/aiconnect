@@ -242,13 +242,15 @@ function readUser(reading: Reading, parts: WirePart[]): void {
 // Each content's parts are validated once and appended, so a long stream stays linear in the number of chunks. The
 // contents are copied, so the app's body stays as it sent it.
 function turns(contents: WireContent[]): WireContent[] {
-  const merged: WireContent[] = [];
+  const merged: (WireContent & { parts: WirePart[] })[] = [];
   for (const content of contents) {
     const parts = objectList(content.parts, 'parts');
     const last = merged.at(-1);
     if (last?.role === 'model' && content.role === 'model') {
-      const lastParts = last.parts ?? (last.parts = []);
-      lastParts.push(...parts);
+      // One push per part: push(...parts) passes every part as an argument, and 200,000 parts overflow the stack.
+      for (const part of parts) {
+        last.parts.push(part);
+      }
     } else {
       merged.push({ ...content, parts: [...parts] });
     }
