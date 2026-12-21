@@ -19,11 +19,14 @@ export class ProviderSilence {
   // Aborts the fetch while it waits for the headers, with the caller's own signal.
   readonly signal: AbortSignal;
   private readonly controller = new AbortController();
+  private readonly release: () => void;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private bodies: TransformStreamDefaultController<Bytes>[] = [];
 
   constructor(signal?: AbortSignal) {
-    this.signal = eitherSignal(signal, this.controller.signal);
+    const joined = eitherSignal(signal, this.controller.signal);
+    this.signal = joined.signal;
+    this.release = joined.release;
   }
 
   /** Whether the provider stayed silent for the whole limit. */
@@ -55,6 +58,7 @@ export class ProviderSilence {
   /** The call ended: no limit runs after it. */
   end(): void {
     clearTimeout(this.timer);
+    this.release();
   }
 
   // A fetch honours its signal while it waits for the headers. A body is failed through its own stream, so the

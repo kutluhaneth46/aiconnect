@@ -38,6 +38,8 @@ interface CallRun {
 export interface ResumedWait {
   waited: Promise<string | ToolResultPart[]>;
   decline: AbortController;
+  // Drops the fallback listeners of this wait's join once the call settled or was declined (eitherSignal.ts).
+  release: () => void;
 }
 
 // Asks the source for each call an earlier run left without a result, once per id, since a later call with the same
@@ -52,10 +54,15 @@ export function resumeWaiting(tools: ToolSource, calls: ToolCall[], run: Convers
       continue;
     }
     const decline = new AbortController();
-    const signal = eitherSignal(run.signal, decline.signal);
+    const { signal, release } = eitherSignal(run.signal, decline.signal);
     const waited = tools.resume?.(call.name, call.id, { signal, images }) ?? null;
     waited?.catch(() => {});
-    waits.set(call.id, waited && { waited, decline });
+    if (!waited) {
+      release();
+      waits.set(call.id, null);
+      continue;
+    }
+    waits.set(call.id, { waited, decline, release });
   }
   return waits;
 }

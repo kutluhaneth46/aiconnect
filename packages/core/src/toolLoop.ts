@@ -95,6 +95,8 @@ export interface ConversationRun {
   added: ChatMessage[];
   approvalMemory?: ApprovalMemory;
   signal?: AbortSignal;
+  // Drops the fallback listeners of a guarded run's join once the question ended (eitherSignal.ts).
+  releaseSignal?: () => void;
   watch?: StreamWatch;
 }
 
@@ -150,9 +152,9 @@ function startRun(options: ConversationOptions): ConversationRun {
     throw new GuardStop('question', verdict.reason);
   }
   const cut = new AbortController();
-  const signal = eitherSignal(options.signal, cut.signal);
+  const { signal, release } = eitherSignal(options.signal, cut.signal);
   const watch = watchStream(guard, options.onText, () => cut.abort());
-  return { options, history, added: [], approvalMemory, signal, watch };
+  return { options, history, added: [], approvalMemory, signal, releaseSignal: release, watch };
 }
 
 // The model receives each tool's name, description and input schema. A tool's title and annotations are for the
@@ -325,16 +327,21 @@ async function answerToolCalls(run: ConversationRun, calls: ToolCall[], tools: O
     const held = repeated ? undefined : resumed?.get(call.id);
     if ('refusal' in approved) {
       held?.decline.abort();
+      held?.release();
       results.push(approved.refusal);
       continue;
     }
     count.ran += 1;
     // A refused call never reaches `onToolCall`, so the page opens no paragraph for it, and nor does the guard.
     run.watch?.toolCalled();
-    const result = await runToolCall(tools.source, call, run,
-      { approvalToken: approved.approvalToken, resumed: held?.waited });
-    options.guard?.remember([result]);
-    results.push(result);
+    try {
+      const result = await runToolCall(tools.source, call, run,
+        { approvalToken: approved.approvalToken, resumed: held?.waited });
+      options.guard?.remember([result]);
+      results.push(result);
+    } finally {
+      held?.release();
+    }
   }
   return results;
 }
@@ -377,11 +384,17 @@ async function answerWaitingCalls(run: ConversationRun,
   const { tools, messages } = run.options;
   const waiting = waitingCalls(messages);
   const resumed = tools ? resumeWaiting(tools, waiting, run) : new Map<string, null>();
-  const held = waiting.filter((call) => resumed.get(call.id));
-  run.added.push(...unheldResults(waiting.filter((call) => !resumed.get(call.id))));
-  if (tools && held.length > 0) {
-    const definitions = await untilStopped(catalog(tools), run.signal);
-    run.added.push(...await answerToolCalls(run, held, { source: tools, definitions }, resumed));
+  try {
+    const held = waiting.filter((call) => resumed.get(call.id));
+    run.added.push(...unheldResults(waiting.filter((call) => !resumed.get(call.id))));
+    if (tools && held.length > 0) {
+      const definitions = await untilStopped(catalog(tools), run.signal);
+      run.added.push(...await answerToolCalls(run, held, { source: tools, definitions }, resumed));
+    }
+  } finally {
+    for (const wait of resumed.values()) {
+      wait?.release();
+    }
   }
 }
 
@@ -402,39 +415,43 @@ export async function runConversation(options: ConversationOptions): Promise<Cha
   options.signal?.throwIfAborted();
   checkMaxSteps(options.maxSteps);
   const run = startRun(options);
-  const { tools } = options;
-  // The catalog is read once, at the first step that offers tools. A run of one step never reads it, so
-  // a catalog that cannot be read does not stop an answer that could not have used it. The read starts inside an
-  // async function, so a `listTools` that throws before it returns a promise fails as the site's tools too; Safari
-  // has `Promise.try`, which would do the same, only from 18.2.
-  let catalog: Promise<ToolDefinition[]> | undefined;
-  const catalogOf = (source: ToolSource) => catalog ??= (async () => source.listTools({ signal: run.signal }))()
-    .catch((error: unknown) => {
-      throw error instanceof WalletRequestError && error.code ? error : toolsFailed(error);
-    });
-  await answerWaitingCalls(run, catalogOf);
-  if (tools && options.allowedCall) {
-    await runAllowedCall(run, tools, options.allowedCall);
-  }
-  const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
-
-  for (let step = 0; step < maxSteps; step += 1) {
-    // A run stopped once a tool returned, as from `onToolResult`, reads no catalog and asks the model nothing more.
-    run.signal?.throwIfAborted();
-    // The last step offers no tools, so the model has to conclude.
-    const offered = tools && step < maxSteps - 1 ? await untilStopped(catalogOf(tools), run.signal) : undefined;
-    const response = await askModel(run, offered);
-    refuseCutToolCalls(response);
-    const message = withReadArguments(response.message);
-    if (!tools || !offered || !message.toolCalls?.length) {
-      refuseEmptyAnswer(run, response);
-      run.added.push(concluding(message));
-      return run.added;
+  try {
+    const { tools } = options;
+    // The catalog is read once, at the first step that offers tools. A run of one step never reads it, so
+    // a catalog that cannot be read does not stop an answer that could not have used it. The read starts inside an
+    // async function, so a `listTools` that throws before it returns a promise fails as the site's tools too; Safari
+    // has `Promise.try`, which would do the same, only from 18.2.
+    let catalog: Promise<ToolDefinition[]> | undefined;
+    const catalogOf = (source: ToolSource) => catalog ??= (async () => source.listTools({ signal: run.signal }))()
+      .catch((error: unknown) => {
+        throw error instanceof WalletRequestError && error.code ? error : toolsFailed(error);
+      });
+    await answerWaitingCalls(run, catalogOf);
+    if (tools && options.allowedCall) {
+      await runAllowedCall(run, tools, options.allowedCall);
     }
-    run.added.push(message);
-    run.added.push(...await answerToolCalls(run, message.toolCalls, { source: tools, definitions: offered }));
+    const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
+
+    for (let step = 0; step < maxSteps; step += 1) {
+      // A run stopped once a tool returned, as from `onToolResult`, reads no catalog and asks the model nothing more.
+      run.signal?.throwIfAborted();
+      // The last step offers no tools, so the model has to conclude.
+      const offered = tools && step < maxSteps - 1 ? await untilStopped(catalogOf(tools), run.signal) : undefined;
+      const response = await askModel(run, offered);
+      refuseCutToolCalls(response);
+      const message = withReadArguments(response.message);
+      if (!tools || !offered || !message.toolCalls?.length) {
+        refuseEmptyAnswer(run, response);
+        run.added.push(concluding(message));
+        return run.added;
+      }
+      run.added.push(message);
+      run.added.push(...await answerToolCalls(run, message.toolCalls, { source: tools, definitions: offered }));
+    }
+    return run.added;
+  } finally {
+    run.releaseSignal?.();
   }
-  return run.added;
 }
 
 export function finalAnswer(messages: ChatMessage[]): AssistantMessage | null {

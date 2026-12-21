@@ -106,18 +106,32 @@ test('a resumed call the visitor declines has its task cancelled with a Stop and
 });
 
 // The chat always passes the visitor's signal (react chatRun.ts), so a page reloaded while a call still waits joins
-// it with the decline here; the other tests pass no signal and never reach that join.
+// it with the decline here; the other tests pass no signal and never reach that join. Stop during that wait must
+// reach the resume signal even without AbortSignal.any; once the wait ends, release drops the fallback listeners.
 test('a call left without a result resumes, and follows the visitor\'s Stop, without AbortSignal.any', async (t) => {
   const native = Object.getOwnPropertyDescriptor(AbortSignal, 'any')!;
   Reflect.deleteProperty(AbortSignal, 'any');
   t.after(() => Object.defineProperty(AbortSignal, 'any', native));
-  const { tools, resumed } = shop(['c1']);
+  const resumed: [string, string, ToolResumeOptions][] = [];
+  const tools: ToolSource = {
+    listTools: async () => [ORDER],
+    callTool: async () => 'unused',
+    resume: (name, callId, options = {}) => {
+      resumed.push([name, callId, options]);
+      // Stays open until the visitor's Stop aborts the joined signal.
+      return new Promise(() => undefined);
+    },
+  };
   const { approval } = cards('approve');
   const { session } = sessionAnswering({ role: 'assistant', content: 'Order 7 is placed.' });
   const stop = new AbortController();
-  const added = await runConversation({ session, tools, approval, messages: left, signal: stop.signal });
-  assert.deepEqual(added.map(({ role }) => role), ['tool', 'assistant']);
+  const run = runConversation({ session, tools, approval, messages: left, signal: stop.signal });
+  for (let wait = 0; wait < 50 && resumed.length === 0; wait += 1) {
+    await Promise.resolve();
+  }
+  assert.equal(resumed.length, 1);
   stop.abort('Stop');
+  await assert.rejects(run, (error: unknown) => error === 'Stop');
   assert.equal(resumed[0][2].signal?.reason, 'Stop');
 });
 

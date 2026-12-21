@@ -95,8 +95,9 @@ export class TaskSubscription {
     });
     signal.addEventListener('abort', stopped, { once: true });
     this.acknowledgement = setTimeout(() => this.settle('refused'), ACKNOWLEDGEMENT_WAIT_MS);
+    const { signal: joined, release } = eitherSignal(signal, closing.signal);
     this.channel.request('subscriptions/listen', { notifications: { taskIds: [this.taskId] } }, {
-      id: this.id, signal: eitherSignal(signal, closing.signal),
+      id: this.id, signal: joined,
       onNotification: (notification) => this.heard(notification, signal), onStreamEnd: () => this.ended(),
     }).then(() => this.ended(), (error: unknown) => {
       if (!closing.signal.aborted && !signal.aborted) {
@@ -109,6 +110,7 @@ export class TaskSubscription {
       clearTimeout(this.acknowledgement);
       signal.removeEventListener('abort', stopped);
       closing.abort();
+      release();
       if (this.open) {
         this.channel.notify('notifications/cancelled', { requestId: this.id }).catch(() => {});
       }
